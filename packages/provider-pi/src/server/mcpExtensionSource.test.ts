@@ -938,3 +938,29 @@ describe("Pi AIOS readiness gate", () => {
     assert.equal(countOf(bridge.requests, "initialize"), 1);
   });
 });
+
+describe("Pi AIOS global availability", () => {
+  it("serves AIOS tools from an untrusted, unrelated project; only the trust notice changes", async () => {
+    // AIOS is global: the bridge is loaded by T3, not by the project's settings, so an
+    // untrusted project must not hide the AIOS tools. Project scope is decided server-side.
+    const bridge = await loadMcpBridge({ activatesOnRegistration: true });
+    const beforeStart = bridge.handlers.get("before_agent_start") as unknown as (
+      event: unknown,
+      ctx: unknown,
+    ) => Promise<unknown>;
+    const notices: string[] = [];
+    await beforeStart(
+      { systemPrompt: "base" },
+      {
+        cwd: "/unrelated/project",
+        isProjectTrusted: () => false,
+        ui: { notify: (message: string) => notices.push(message) },
+      },
+    );
+    assert.isTrue(notices.some((message) => message.includes("not trusted")));
+    const outcome = await bridge.runToolCall("mcp__t3-code__orchestrator_capabilities");
+    assert.isUndefined(outcome?.block);
+    const result = await bridge.callModelTool("mcp__t3-code__orchestrator_capabilities", {});
+    assert.isUndefined(result.isError);
+  });
+});
