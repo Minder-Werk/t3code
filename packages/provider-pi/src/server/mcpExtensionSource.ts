@@ -295,7 +295,10 @@ function createMcpClient(endpoint: string, token: string) {
     if (nextSession) sessionId = nextSession;
     const body = await response.text();
     if (!response.ok) {
-      throw new Error(\`MCP \${method} failed (\${response.status}): \${body.slice(0, 400)}\`);
+      throw Object.assign(
+        new Error(\`MCP \${method} failed (\${response.status}): \${body.slice(0, 400)}\`),
+        { status: response.status },
+      );
     }
     if (body.length === 0) return undefined;
     const parsed = parseSseOrJson(body, response.headers.get("content-type") ?? "");
@@ -315,6 +318,9 @@ function createMcpClient(endpoint: string, token: string) {
   };
 
   return {
+    reset() {
+      sessionId = undefined;
+    },
     async connect(signal?: AbortSignal) {
       await request(
         "initialize",
@@ -525,6 +531,19 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   };
 
   pi.on("tool_call", async (event, ctx) => {
+    // Fail closed: an AIOS call is never sent while its bridge cannot be reached.
+    if (
+      endpoint !== undefined &&
+      token !== undefined &&
+      (event.toolName.startsWith("mcp__t3-code__") || event.toolName.startsWith("mcp__t3_code__"))
+    ) {
+      try {
+        await ensureReady();
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        return { block: true, reason: "AIOS MCP unavailable; the call was not sent: " + message };
+      }
+    }
     const mode = runtimeMode();
     if (mode === "full-access") return;
     const { toolName, input } = event;
@@ -610,11 +629,12 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
             ) {
               return { content: [{ type: "text", text: \`Tool \${toolName} not found\` }], details: {}, isError: true };
             }
-            const result = await client.callTool(
-              name,
-              (params ?? {}) as Record<string, unknown>,
-              signal,
-            );
+            const args = (params ?? {}) as Record<string, unknown>;
+            const result = await client.callTool(name, args, signal).catch(async (error: unknown) => {
+              if ((error as { status?: number } | null)?.status !== 404) throw error;
+              await recoverSession();
+              return client.callTool(name, args, signal);
+            });
             const content = mcpModelContent(result);
             if (isMcpToolError(result) && !content.some((part) => part.type === "text" && part.text.length > 0)) {
               content.push({ type: "text", text: "MCP tool t3-code/" + name + " returned an error" });
@@ -644,6 +664,35 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
       if (started === attempt) started = undefined;
     });
     return attempt;
+  };
+
+  // A delayed or transiently failing AIOS bridge gets bounded retries. After the last one the
+  // call is blocked in tool_call, so the model cannot continue without the governance tools.
+  const READY_ATTEMPTS = 3;
+  const READY_RETRY_MS = 250;
+  const ensureReady = async () => {
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        await ensureStarted();
+        return;
+      } catch (error) {
+        if (attempt >= READY_ATTEMPTS) throw error;
+        await new Promise((resolve) => setTimeout(resolve, READY_RETRY_MS * attempt));
+      }
+    }
+  };
+
+  // A 404 on an established session means the server dropped it. Re-initialize once; concurrent
+  // callers that hit the same drop share one re-initialization.
+  let recovering: Promise<void> | undefined;
+  const recoverSession = () => {
+    recovering ??= (async () => {
+      client.reset();
+      await client.connect(AbortSignal.timeout(10_000));
+    })().finally(() => {
+      recovering = undefined;
+    });
+    return recovering;
   };
 
   // CLI extensions load before builtins, and Pi keeps the first registration

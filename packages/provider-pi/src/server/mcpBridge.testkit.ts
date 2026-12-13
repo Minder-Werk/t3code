@@ -65,6 +65,11 @@ export async function loadMcpBridge(
     readonly inputSchema?: Record<string, unknown>;
     readonly mcpServersEnv?: string;
     readonly onRegisterMcpServer?: (name: string, config: Record<string, unknown>) => void;
+    // Returns a Response to answer the request instead of the default success.
+    readonly fault?: (request: {
+      readonly method: string;
+      readonly ordinal: number;
+    }) => Response | undefined;
   } = {},
 ) {
   const handlers = new Map<string, AgentStartHook>();
@@ -113,6 +118,7 @@ export async function loadMcpBridge(
   const context = NodeVM.createContext({
     process: { env, argv: [] },
     AbortSignal,
+    setTimeout,
     NodeCrypto,
     NodePath,
     Type: { Unsafe: (schema: unknown) => schema },
@@ -132,6 +138,9 @@ export async function loadMcpBridge(
         params?: unknown;
       };
       requests.push(request);
+      const ordinal = requests.filter((current) => current.method === request.method).length - 1;
+      const fault = options.fault?.({ method: request.method, ordinal });
+      if (fault !== undefined) return fault;
       const result =
         request.method === "tools/list"
           ? { tools: catalog }
@@ -258,6 +267,19 @@ export async function loadMcpBridge(
       handlers.clear();
       handlerLists.clear();
       await NodeVM.runInContext("t3McpExtension(pi)", context);
+    },
+    // Runs the tool_call hook as Pi does before a model tool call executes.
+    runToolCall: async (toolName: string) => {
+      const hook = handlers.get("tool_call") as unknown as
+        | ((
+            event: { toolName: string; input: unknown },
+            ctx: unknown,
+          ) => Promise<{ block?: boolean; reason?: string } | undefined>)
+        | undefined;
+      return hook?.(
+        { toolName, input: {} },
+        { cwd: "/fixture", signal: undefined, ui: { confirm: async () => true, notify: () => {} } },
+      );
     },
     getActiveTools: () => activeTools,
     restoreActiveTools: (names: string[]) => {

@@ -854,3 +854,87 @@ describe("Pi user MCP servers", () => {
     assert.include(notices[0]?.message ?? "", "healthy");
   });
 });
+
+describe("Pi AIOS readiness gate", () => {
+  const notFound = () => new Response("not found", { status: 404 });
+  const countOf = (requests: ReadonlyArray<{ readonly method: string }>, method: string) =>
+    requests.filter((request) => request.method === method).length;
+
+  it("waits out a delayed bridge and then sends the call", async () => {
+    // The load-time start is the first initialize; the gate then needs one more retry.
+    const bridge = await loadMcpBridge({
+      activatesOnRegistration: true,
+      fault: (request) =>
+        request.method === "initialize" && request.ordinal < 2 ? notFound() : undefined,
+    });
+    const outcome = await bridge.runToolCall("mcp__t3-code__orchestrator_capabilities");
+    assert.isUndefined(outcome?.block);
+    const result = await bridge.callModelTool("mcp__t3-code__orchestrator_capabilities", {});
+    assert.isUndefined(result.isError);
+    assert.equal(countOf(bridge.requests, "initialize"), 3);
+    assert.equal(countOf(bridge.requests, "tools/call"), 1);
+  });
+
+  it("blocks the AIOS call without sending it when the bridge stays unavailable", async () => {
+    const bridge = await loadMcpBridge({
+      activatesOnRegistration: true,
+      fault: (request) => (request.method === "initialize" ? notFound() : undefined),
+    });
+    const outcome = await bridge.runToolCall("mcp__t3-code__delegate_task");
+    assert.isTrue(outcome?.block === true);
+    assert.include(outcome?.reason ?? "", "AIOS MCP unavailable");
+    assert.equal(countOf(bridge.requests, "tools/call"), 0);
+    // One load-time start plus three gate attempts.
+    assert.equal(countOf(bridge.requests, "initialize"), 4);
+  });
+
+  it("does not gate tools outside the T3 bridge", async () => {
+    const bridge = await loadMcpBridge({
+      activatesOnRegistration: true,
+      fault: (request) => (request.method === "initialize" ? notFound() : undefined),
+    });
+    const outcome = await bridge.runToolCall("bash");
+    assert.isUndefined(outcome?.block);
+  });
+
+  it("re-initializes once when an established session is dropped", async () => {
+    const bridge = await loadMcpBridge({
+      activatesOnRegistration: true,
+      fault: (request) =>
+        request.method === "tools/call" && request.ordinal === 0 ? notFound() : undefined,
+    });
+    const result = await bridge.callModelTool("mcp__t3-code__orchestrator_capabilities", {});
+    assert.isUndefined(result.isError);
+    assert.equal(countOf(bridge.requests, "initialize"), 2);
+    assert.equal(countOf(bridge.requests, "tools/call"), 2);
+  });
+
+  it("shares one initialization across concurrent gated calls", async () => {
+    const bridge = await loadMcpBridge({ activatesOnRegistration: true });
+    const outcomes = await Promise.all([
+      bridge.runToolCall("mcp__t3-code__orchestrator_capabilities"),
+      bridge.runToolCall("mcp__t3-code__delegate_task"),
+      bridge.runToolCall("mcp__t3-code__task_status"),
+    ]);
+    assert.isTrue(outcomes.every((outcome) => outcome?.block === undefined));
+    assert.equal(countOf(bridge.requests, "initialize"), 1);
+  });
+
+  it("keeps a non-404 tool failure as a plain error without re-initializing", async () => {
+    const bridge = await loadMcpBridge({
+      activatesOnRegistration: true,
+      fault: (request) =>
+        request.method === "tools/call"
+          ? new Response("boom", { status: 500 })
+          : undefined,
+    });
+    let failure: unknown;
+    try {
+      await bridge.callModelTool("mcp__t3-code__orchestrator_capabilities", {});
+    } catch (error) {
+      failure = error;
+    }
+    assert.include(String(failure), "failed (500)");
+    assert.equal(countOf(bridge.requests, "initialize"), 1);
+  });
+});
