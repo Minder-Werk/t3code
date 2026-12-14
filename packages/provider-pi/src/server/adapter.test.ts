@@ -2696,7 +2696,13 @@ describe("PiAdapterV2", () => {
   piTest(
     "does not report an unread steer as delivered when Pi exits",
     Effect.gen(function* () {
-      const { fake, harness, thread } = yield* openPi();
+      const history = [
+        sessionMessage("history-user", null, "user", 10),
+        sessionMessage("history-assistant", "history-user", "assistant", 20),
+      ];
+      const { fake, harness, thread } = yield* openPi({
+        setup: (f) => f.setSessionEntries(history, "/fake/forked-session.jsonl"),
+      });
       const turn = yield* beginTurn(thread, fake);
       fake.setStreaming(true);
       const messageId = yield* turn.steer("Queued behind a tool");
@@ -2706,6 +2712,36 @@ describe("PiAdapterV2", () => {
       assert.deepInclude(
         yield* harness.awaitEventOf("steer.updated", (event) => event.status !== "pending"),
         { messageId, status: "cancelled" },
+      );
+      const persisted = thread.currentProviderThread();
+      const sessionFile = persisted.nativeThreadRef?.nativeId;
+      if (typeof sessionFile !== "string") return assert.fail("Pi session was not retained");
+      const { fake: resumedFake, harness: resumedHarness } = yield* openPiSession({
+        initialNativeThreadId: sessionFile,
+        setup: (f) => f.setSessionEntries(history, "/fake/forked-session.jsonl"),
+      });
+      const resumed = yield* resumedHarness.ensureThread({ existingProviderThread: persisted });
+      assert.equal(
+        resumed.currentProviderThread().nativeThreadRef?.nativeId,
+        persisted.nativeThreadRef?.nativeId,
+      );
+      assert.isEmpty(resumedFake.requestsOf("prompt"));
+      assert.isEmpty(resumedFake.requestsOf("switch_session"));
+      assert.isEmpty(resumedFake.requestsOf("new_session"));
+      const next = yield* resumed.startTurn("Continue after exit");
+      assert.equal((yield* resumedFake.takeRequest("prompt"))["message"], "Continue after exit");
+      yield* resumedFake.emitAll(
+        pi.agentStart,
+        pi.assistantStart,
+        pi.textDelta("Ready"),
+        pi.assistantEnd("Ready"),
+        pi.agentEnd(),
+        pi.settled(),
+      );
+      assert.equal((yield* next.awaitTerminal()).status, "completed");
+      assert.equal(
+        resumed.currentProviderThread().nativeConversationHeadRef?.nativeId,
+        "history-assistant",
       );
     }),
   );
