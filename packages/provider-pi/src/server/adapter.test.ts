@@ -5913,6 +5913,100 @@ describe("PiAdapterV2", () => {
 
   it.effect.each([
     {
+      name: "thinking-only length",
+      stopReason: "length",
+      rawStopReason: undefined,
+      content: [{ type: "thinking", thinking: "reasoning" }],
+      retry: false,
+      status: "failed",
+      error: "output token limit",
+    },
+    {
+      name: "raw length",
+      stopReason: "stop",
+      rawStopReason: "length",
+      content: [],
+      retry: false,
+      status: "failed",
+      error: "output token limit",
+    },
+    {
+      name: "visible truncated text",
+      stopReason: "length",
+      rawStopReason: undefined,
+      content: [{ type: "text", text: "Partial answer" }],
+      retry: false,
+      status: "completed",
+      error: undefined,
+    },
+    {
+      name: "successful retry",
+      stopReason: "length",
+      rawStopReason: undefined,
+      content: [{ type: "thinking", thinking: "reasoning" }],
+      retry: true,
+      status: "completed",
+      error: undefined,
+    },
+    {
+      name: "empty stop",
+      stopReason: "stop",
+      rawStopReason: undefined,
+      content: [],
+      retry: false,
+      status: "failed",
+      error: "empty assistant response",
+    },
+  ] as const)("handles $name", ({ stopReason, rawStopReason, content, retry, status, error }) =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakePi;
+      const { runtime, takeEvent } = yield* openRuntime(fake);
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      yield* startTurn(runtime, providerThread);
+      yield* fake.takeRequest("prompt");
+      yield* fake.emit({ type: "agent_start" });
+      yield* fake.emit({
+        type: "message_end",
+        message: { role: "assistant", content, stopReason, rawStopReason, usage: { output: 100 } },
+      });
+      if (retry) {
+        yield* fake.emit({
+          type: "auto_retry_start",
+          attempt: 1,
+          maxAttempts: 2,
+          delayMs: 1_000,
+          errorMessage: "output token limit",
+        });
+        yield* fake.emit({
+          type: "message_end",
+          message: {
+            role: "assistant",
+            content: [{ type: "text", text: "Recovered" }],
+            stopReason: "stop",
+          },
+        });
+        yield* fake.emit({ type: "auto_retry_end", success: true, attempt: 1 });
+      }
+      yield* fake.emit({ type: "agent_settled" });
+      const terminal = yield* takeEvent((event) => event.type === "turn.terminal");
+      assert.isTrue(terminal.type === "turn.terminal" && terminal.status === status);
+      if (
+        error !== undefined &&
+        terminal.type === "turn.terminal" &&
+        terminal.status === "failed"
+      ) {
+        assert.include(terminal.failure.message, error);
+        if (error === "output token limit") assert.include(terminal.failure.message, "100");
+      }
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect.each([
+    {
       pi: "clears its native queue",
       clearQueue: { steering: ["Use the other file", ""], followUp: ["Then summarize"] },
       notices: [
