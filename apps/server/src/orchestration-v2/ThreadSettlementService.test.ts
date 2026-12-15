@@ -7,6 +7,7 @@ import {
   type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
 
 import type * as ProjectionStore from "./ProjectionStore.ts";
 import * as ThreadSettlementService from "./ThreadSettlementService.ts";
@@ -432,4 +433,41 @@ describe("worktreeUsedByOtherThread", () => {
     const archivedParent = sibling("archived-parent", { archivedAt: at(-1) });
     expect(used([childOf(archivedParent.id)], [archivedParent])).toBe(false);
   });
+});
+
+describe("pullRequestLookupCwd", () => {
+  const lookup = (
+    worktreePath: string | null,
+    folders: {
+      readonly withGit?: ReadonlyArray<string>;
+      readonly repositories?: ReadonlyArray<string>;
+    },
+  ) =>
+    ThreadSettlementService.pullRequestLookupCwd(
+      { worktreePath, workspaceRoot: "/projects/root" },
+      {
+        hasGitEntry: (folder) => Effect.succeed(folders.withGit?.includes(folder) ?? false),
+        isRepository: (folder) => Effect.succeed(folders.repositories?.includes(folder) ?? false),
+      },
+    );
+
+  it.effect("skips a multi-repository thread folder whose project root is no repository", () =>
+    Effect.gen(function* () {
+      expect(yield* lookup("/worktrees/task", {})).toBeNull();
+      expect(yield* lookup(null, {})).toBeNull();
+    }),
+  );
+
+  it.effect(
+    "keeps a worktree with .git, and falls back to a project root that is a repository",
+    () =>
+      Effect.gen(function* () {
+        expect(yield* lookup("/worktrees/task", { withGit: ["/worktrees/task"] })).toBe(
+          "/worktrees/task",
+        );
+        expect(yield* lookup("/worktrees/gone", { repositories: ["/projects/root"] })).toBe(
+          "/projects/root",
+        );
+      }),
+  );
 });

@@ -262,6 +262,27 @@ export function worktreeUsedByOtherThread(
   );
 }
 
+/**
+ * Where a thread's branch pull request is looked up, or null when nothing there is a repository.
+ * A worktree folder can outlive its .git, so the project root stands in for it; a multi-repository
+ * thread folder and a project root holding several repositories are neither, and git fails there
+ * with not_a_repository.
+ */
+export const pullRequestLookupCwd = Effect.fn("ThreadSettlementService.pullRequestLookupCwd")(
+  function* (
+    thread: { readonly worktreePath: string | null; readonly workspaceRoot: string },
+    probe: {
+      readonly hasGitEntry: (folder: string) => Effect.Effect<boolean>;
+      readonly isRepository: (folder: string) => Effect.Effect<boolean>;
+    },
+  ) {
+    if (thread.worktreePath !== null && (yield* probe.hasGitEntry(thread.worktreePath))) {
+      return thread.worktreePath;
+    }
+    return (yield* probe.isRepository(thread.workspaceRoot)) ? thread.workspaceRoot : null;
+  },
+);
+
 export function resolveAutoSettlementAt(input: {
   readonly thread: ProjectionStore.ProjectionSettlementCandidate;
   readonly pullRequest: SettlementPullRequest | null;
@@ -523,23 +544,29 @@ export const make = Effect.gen(function* () {
     }
     const projects = new Map(projectShells.map((project) => [project.id, project]));
     const lookupCwdByThreadId = new Map<string, string>();
+    // Threads whose folder and project root are no repository have no branch of their own here.
+    const noRepositoryThreadIds = new Set<string>();
     yield* Effect.forEach(
       lookupCandidates,
       (thread) =>
         Effect.gen(function* () {
           const project = projects.get(thread.projectId);
           if (project === undefined || thread.branch === null) return;
-          // A worktree folder can outlive its .git, and git there fails with not_a_repository.
-          // An unreadable .git keeps the worktree, so git fails there and the thread is skipped.
-          lookupCwdByThreadId.set(
-            thread.id,
-            thread.worktreePath !== null &&
-              (yield* fileSystem
-                .exists(path.join(thread.worktreePath, ".git"))
-                .pipe(Effect.orElseSucceed(() => true)))
-              ? thread.worktreePath
-              : project.workspaceRoot,
+          const cwd = yield* pullRequestLookupCwd(
+            { worktreePath: thread.worktreePath, workspaceRoot: project.workspaceRoot },
+            {
+              // A probe that fails keeps the folder, so git decides as before.
+              hasGitEntry: (folder) =>
+                fileSystem.exists(path.join(folder, ".git")).pipe(Effect.orElseSucceed(() => true)),
+              isRepository: (folder) =>
+                git.localStatus({ cwd: folder }).pipe(
+                  Effect.map((status) => status.isRepo),
+                  Effect.orElseSucceed(() => true),
+                ),
+            },
           );
+          if (cwd === null) noRepositoryThreadIds.add(thread.id);
+          else lookupCwdByThreadId.set(thread.id, cwd);
         }),
       { concurrency: 8, discard: true },
     );
@@ -685,7 +712,7 @@ export const make = Effect.gen(function* () {
         }
         return terminal;
       }
-      if (thread.branch === null) return null;
+      if (thread.branch === null || noRepositoryThreadIds.has(thread.id)) return null;
       const cwd = lookupCwdByThreadId.get(thread.id);
       if (cwd === undefined) {
         return yield* Effect.die(new Error("thread project not found"));
