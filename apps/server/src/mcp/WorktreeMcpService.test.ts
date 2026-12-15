@@ -557,3 +557,28 @@ describe("t3_worktree_status", () => {
     }).pipe(Effect.provide(harness.layer));
   });
 });
+
+describe("t3_worktree_add_repository", () => {
+  const addRepository = (harness: ReturnType<typeof makeHarness>) =>
+    Effect.gen(function* () {
+      const service = yield* WorktreeMcpService.WorktreeMcpService;
+      return yield* service.addRepository(harness.scope, { repositoryPath: "/projects/api" });
+    }).pipe(Effect.exit, Effect.provide(harness.layer));
+
+  it.effect("points a thread in the project folder at a handoff instead", () =>
+    Effect.gen(function* () {
+      const exit = yield* addRepository(makeHarness());
+      expectTypedFailure(exit, { code: "invalid_request" });
+      expect(JSON.stringify(exit)).toContain("t3_worktree_handoff");
+    }),
+  );
+
+  it.effect("refuses a worktree that is one repository, not a multi-repository folder", () =>
+    Effect.gen(function* () {
+      const exit = yield* addRepository(
+        makeHarness({ thread: { branch: "feature/a", worktreePath: "/worktrees/project/a" } }),
+      );
+      expectTypedFailure(exit, { code: "invalid_request" });
+    }),
+  );
+});

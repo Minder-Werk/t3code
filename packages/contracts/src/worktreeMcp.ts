@@ -74,6 +74,18 @@ export const WorktreeMcpHandoffResult = Schema.Struct({
 });
 export type WorktreeMcpHandoffResult = typeof WorktreeMcpHandoffResult.Type;
 
+export const WorktreeMcpAddRepositoryInput = Schema.Struct({
+  repositoryPath: TrimmedNonEmptyString.annotate({
+    description: "Its path, or where it is linked in this thread's folder.",
+  }),
+  startFromOrigin: Schema.optional(
+    Schema.Boolean.annotate({
+      description: "Default: server setting.",
+    }),
+  ),
+});
+export type WorktreeMcpAddRepositoryInput = typeof WorktreeMcpAddRepositoryInput.Type;
+
 export const WorktreeMcpStatusResult = Schema.Struct({
   attached: Schema.Boolean,
   worktreePath: Schema.NullOr(TrimmedNonEmptyString),

@@ -4,7 +4,9 @@ import {
   type TaskFolderError,
   MessageId,
   type ProjectId,
+  type TaskFolder,
   WorktreeMcpFailure,
+  type WorktreeMcpAddRepositoryInput,
   type WorktreeMcpContinuationStatus,
   type WorktreeMcpHandoffInput,
   type WorktreeMcpHandoffResult,
@@ -21,6 +23,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import type * as PlatformError from "effect/PlatformError";
 
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
@@ -30,6 +33,7 @@ import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.t
 import * as ServerSettings from "../serverSettings.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsStatusBroadcaster from "../vcs/VcsStatusBroadcaster.ts";
+import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
 import type { McpInvocationScope, McpThreadInvocationScope } from "./McpInvocationContext.ts";
 
@@ -43,6 +47,10 @@ export class WorktreeMcpService extends Context.Service<
     readonly status: (
       scope: McpInvocationScope,
     ) => Effect.Effect<WorktreeMcpStatusResult, WorktreeMcpFailure>;
+    readonly addRepository: (
+      scope: McpInvocationScope,
+      input: WorktreeMcpAddRepositoryInput,
+    ) => Effect.Effect<TaskFolder, WorktreeMcpFailure>;
     readonly listRefs: (
       input: Omit<VcsListRefsInput, "cwd"> & {
         readonly worktreePath: string | null;
@@ -72,6 +80,7 @@ const asOperationFailed = (prefix: string) =>
 const make = Effect.gen(function* () {
   const random = yield* SecureRandom.SecureRandom;
   const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
   const threadManagement = yield* ThreadManagementService.ThreadManagementService;
   const projects = yield* ProjectService.ProjectService;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
@@ -553,6 +562,42 @@ const make = Effect.gen(function* () {
     },
   );
 
+  // A multi-repository thread starts with some repositories only linked; this gives one its
+  // worktree on the thread's branch, so a thread checks out just what it changes.
+  const addRepository: WorktreeMcpService["Service"]["addRepository"] = Effect.fn(
+    "WorktreeMcpService.addRepository",
+  )(function* (callerScope, input) {
+    yield* requireCapability(callerScope);
+    const scope = yield* requireThreadScope(callerScope);
+    const { worktreePath } = (yield* loadThread(scope)).thread;
+    if (worktreePath === null) {
+      return yield* failure(
+        "invalid_request",
+        "This thread works in the project folder, where every repository is already checked out. Use `t3_worktree_handoff` to move it into a worktree.",
+      );
+    }
+    const taskFolder = yield* taskFolders
+      .find(worktreePath)
+      .pipe(asOperationFailed("Unable to read this thread's folder"));
+    if (taskFolder === null) {
+      return yield* failure(
+        "invalid_request",
+        "This thread's worktree is a single repository, so it has no other repository to add.",
+      );
+    }
+    const requested = path.resolve(input.repositoryPath);
+    const repositoryPath = isWithinRoot(path, requested, taskFolder.root)
+      ? path.join(taskFolder.anchor, path.relative(taskFolder.root, requested))
+      : requested;
+    return yield* taskFolders
+      .addRepository({
+        threadId: scope.thread.threadId,
+        repositoryPath,
+        startFromOrigin: input.startFromOrigin,
+      })
+      .pipe(Effect.mapError((error) => failure("invalid_request", error.detail)));
+  });
+
   const listRefs: WorktreeMcpService["Service"]["listRefs"] = Effect.fn(
     "WorktreeMcpService.listRefs",
   )(function* ({ worktreePath, workspaceRoot, ...refs }) {
@@ -564,7 +609,7 @@ const make = Effect.gen(function* () {
     return yield* gitWorkflow.listRefs({ ...refs, cwd });
   });
 
-  return WorktreeMcpService.of({ handoff, status, listRefs });
+  return WorktreeMcpService.of({ handoff, status, addRepository, listRefs });
 });
 
 export const layer: Layer.Layer<
@@ -572,6 +617,7 @@ export const layer: Layer.Layer<
   never,
   | SecureRandom.SecureRandom
   | FileSystem.FileSystem
+  | Path.Path
   | ThreadManagementService.ThreadManagementService
   | ProjectService.ProjectService
   | ServerSettings.ServerSettingsService
